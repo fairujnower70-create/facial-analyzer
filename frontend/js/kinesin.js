@@ -1,8 +1,11 @@
-// Kinesin: a tiny, cute robot friend that lives in the bottom-left corner of
-// every signed-in page. He has only one job: when you touch (tap / click) him,
-// he says a short, friendly line out loud in a natural human voice.
-// No chat, no songs, no jokes. Nothing is sent to any server or stored.
-// His voice is the browser's text-to-speech, using the most natural voice on the device.
+// Kinesin: a tiny, friendly robot who TALKS WITH YOU by voice, like a real person.
+// Touch him: he says hello, then listens. Speak to him and he answers out loud in
+// a natural human voice, then listens again. Touch him again to stop.
+// There is no chat box, no songs, no jokes and no dancing: just voice.
+// You talk with the microphone (browser speech recognition: Chrome / Edge / Safari);
+// he answers using the same /api/chat as Mood Buddy (with a small local fallback)
+// and the browser's text-to-speech. Nothing is stored on the server.
+// He is a friendly companion, not a therapist.
 (function () {
   if (window.Kinesin) return;
   console.log('Kinesin v7 loaded');
@@ -31,6 +34,7 @@
   .kin-bulb{animation:kGlow 2.2s ease-in-out infinite}
   .kin .eyes-n{animation:kBlink 4.5s infinite;transform-origin:50% 50%}
   .kin .eyes-h,.kin .eyes-s,.kin .m-open,.kin .m-sad,.kin .tear{display:none}
+  .kin.listen .kin-bulb{fill:#f43f5e;animation:kGlow .6s ease-in-out infinite}
   .kin.laugh .eyes-n{display:none}
   .kin.laugh .eyes-h{display:block}
   .kin.sad .eyes-n{display:none}.kin.sad .eyes-s,.kin.sad .m-sad,.kin.sad .tear{display:block}
@@ -92,11 +96,11 @@
   // ---------------------------------------------------------------- helpers
   let token = 0;              // bumping this cancels whatever Kinesin is saying
   let capTimer = null, actx = null, master = null;
-  let speaking = false, lastLine = -1, nudged = false, lowMood = false;
+  let nudged = false;
   const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
   const pick = (a) => a[Math.floor(Math.random() * a.length)];
   const mode = (...names) => {
-    ['talk', 'laugh', 'sad'].forEach((n) => root.classList.remove(n));
+    ['talk', 'laugh', 'sad', 'listen'].forEach((n) => root.classList.remove(n));
     names.forEach((n) => n && root.classList.add(n));
   };
   function caption(text, ms) {
@@ -154,7 +158,8 @@
   }
 
   // Speaks one line (split into short phrases so it sounds natural).
-  function say(text, t) {
+  function say(text, t, opts) {
+    opts = opts || {};
     const wait = Math.max(900, text.length * 62);
     if (!synth || prefs.muted) return sleep(wait);
     const clean = text.replace(EMOJI, ' ').replace(/\s+/g, ' ').trim();
@@ -168,8 +173,8 @@
         parts.forEach((p) => {
           const u = new SpeechSynthesisUtterance(p);
           if (voice) { u.voice = voice; u.lang = voice.lang; }
-          u.pitch = 1.05;                           // natural human pitch
-          u.rate = 0.97 + Math.random() * 0.06;
+          u.pitch = opts.sad ? 0.98 : 1.05;          // natural human pitch
+          u.rate = (opts.plain || opts.sad) ? 0.9 : 0.97 + Math.random() * 0.06;
           u.volume = 1;
           u.onend = u.onerror = () => { if (--left <= 0) fin(); };
           synth.speak(u);
@@ -179,55 +184,135 @@
     });
   }
 
-  // ---------------------------------------------------------------- what he says
-  const LINES = [
-    "Hi! I'm Kinesin, your little robot friend.",
-    "Hello! Nice to see you today.",
-    "Hello there! You are doing great.",
-    "Hee hee, that tickles! Hello!",
-    "Hi friend! Remember to smile a little.",
-    "I am happy you tapped me.",
-    "Hello! Don't forget to drink some water.",
-    "Hi! Take a slow, deep breath with me. In, and out.",
-    "You are awesome, just the way you are.",
-    "Hey! I'm right here in the corner if you need a friend."
-  ];
-  const COMFORT = [
-    "Hey, you look a little down. It's okay. I'm right here with you.",
-    "Hello friend. Take a slow breath. Everything will be okay."
-  ];
+  // ---------------------------------------------------------------- conversation
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  const history = [];
+  let active = false;      // a conversation is going on
+  let rec = null, silent = 0, lowMood = false;
+  let lang = 'en-US';
 
-  // ---------------------------------------------------------------- behaviour
-  function stopAll() {
-    token++;
-    try { synth && synth.cancel(); } catch (_) {}
-    clearTimeout(capTimer); cap.classList.remove('on');
-    mode(); speaking = false;
+  const FALLBACK = {
+    sad: ["I'm sorry you're feeling that way. I'm here with you. Do you want to tell me what happened?", "That sounds hard. Take a slow breath with me. I'm listening."],
+    stressed: ["That sounds like a lot. Let's take it one small step at a time. What is worrying you most?", "Okay, breathe in slowly, and out. I'm here. What's on your mind?"],
+    _default: ["I hear you. Tell me a little more.", "Thanks for telling me. How does that make you feel?", "I'm listening. Go on, I'm here."]
+  };
+  const kindOf = (v) => /\b(sad|cry|crying|lonely|down|hopeless|depress)/i.test(v) ? 'sad'
+    : /\b(stress|anxious|anxiety|worried|panic|overwhelm|pressure)/i.test(v) ? 'stressed' : '';
+
+  async function speak(line, opts) {
+    const t = token;
+    mode(opts && opts.sad ? 'sad' : 'talk'); root.classList.add('talk');
+    caption(line, Math.max(4000, line.length * 70));
+    await say(line, t, opts);
+    if (token !== t) return false;
+    mode();
+    return true;
   }
 
-  async function talk() {
-    // touching him while he is talking makes him stop
-    if (speaking) { stopAll(); return; }
-    stopAll(); const t = token; speaking = true;
+  async function ask(text) {
+    const kind = kindOf(text);
+    let reply = '', crisis = false;
+    try {
+      const r = await fetch('/api/chat', {
+        method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message: text, history: history.slice(-8), live: null })
+      });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok || !data.reply) throw new Error(data.error || 'failed');
+      reply = data.reply; crisis = !!data.crisis;
+    } catch (_) {
+      reply = pick(FALLBACK[kind] || FALLBACK._default);
+    }
+    history.push({ role: 'user', content: text }, { role: 'assistant', content: reply });
+    return { reply, crisis, kind };
+  }
+
+  // speak only the first few sentences so it feels like a real chat, not a lecture
+  function shorten(reply) {
+    const sents = reply.replace(/\s+/g, ' ').match(/[^.!?]+[.!?]*/g) || [reply];
+    let out = '';
+    for (const sn of sents) { if (out && (out + sn).length > 260) break; out += sn; }
+    return out.trim();
+  }
+
+  function listen() {
+    const t = token;
+    if (!active || !SR) return;
+    try { rec && rec.abort(); } catch (_) {}
+    rec = new SR();
+    rec.lang = lang; rec.interimResults = false; rec.maxAlternatives = 1; rec.continuous = false;
+    let heard = '';
+    rec.onresult = (ev) => { heard = (ev.results[0] && ev.results[0][0] && ev.results[0][0].transcript || '').trim(); };
+    rec.onerror = (ev) => {
+      if (ev && (ev.error === 'not-allowed' || ev.error === 'service-not-allowed')) {
+        heard = ''; silent = 99; caption('Please allow the microphone so I can hear you 🎤', 6000);
+      }
+    };
+    rec.onend = async () => {
+      rec = null;
+      if (token !== t || !active) return;
+      mode();
+      if (!heard) {
+        silent++;
+        if (silent >= 3) { await finish("I'm still here. Just touch me when you want to talk again."); return; }
+        if (silent === 2) { await speak("Are you still there? I'm listening."); if (token !== t) return; }
+        listen(); return;
+      }
+      silent = 0;
+      caption('“' + heard + '”', 2500);
+      mode('talk');
+      const { reply, crisis, kind } = await ask(heard);
+      if (token !== t || !active) return;
+      const ok = await speak(shorten(reply), { plain: crisis, sad: crisis || kind === 'sad' });
+      if (!ok) return;
+      listen();
+    };
+    mode('listen');
+    caption('🎤 Listening… speak to me', 4000);
+    try { rec.start(); } catch (_) { active = false; mode(); }
+  }
+
+  async function finish(line) {
+    const t = token;
+    if (line) await speak(line);
+    if (token !== t) return;
+    active = false; mode();
+  }
+
+  function stopAll() {
+    token++;
+    active = false;
+    try { rec && rec.abort(); } catch (_) {}
+    rec = null;
+    try { synth && synth.cancel(); } catch (_) {}
+    clearTimeout(capTimer); cap.classList.remove('on');
+    mode();
+  }
+
+  async function begin() {
+    stopAll(); const t = token;
+    active = true; silent = 0;
+    const hello = lowMood
+      ? "Hey, you look a little down. I'm right here. Do you want to talk about it?"
+      : pick(["Hi! I'm Kinesin. How are you feeling today?", "Hello, my friend! How was your day?", "Hey there! It's nice to see you. How are you?"]);
+    const sad = lowMood; lowMood = false;
+    if (!SR) {
+      await speak(hello, { sad });
+      if (token !== t) return;
+      caption("I can't hear you in this browser, but you can try Chrome, Edge or Safari so we can talk.", 7000);
+      active = false; return;
+    }
     audio();
-    let line;
-    if (lowMood) { line = pick(COMFORT); lowMood = false; }
-    else { let i; do { i = Math.floor(Math.random() * LINES.length); } while (i === lastLine && LINES.length > 1); lastLine = i; line = LINES[i]; }
-    mode(/down|okay/.test(line) ? 'sad' : 'talk');
-    root.classList.add('talk');
-    if (prefs.muted) { caption(line + ' (sound is off)', 3500); } else { caption(line, 5000); }
-    await say(line, t);
-    if (token !== t) return;
-    mode('laugh');
-    await sleep(900);
-    if (token !== t) return;
-    mode(); speaking = false;
+    const ok = await speak(hello, { sad });
+    if (!ok || token !== t) return;
+    listen();
   }
 
   // ---------------------------------------------------------------- wiring
   bot.addEventListener('click', () => {
     if (root.classList.contains('hidden')) { root.classList.remove('hidden'); prefs.hidden = false; savePrefs(); }
-    talk();
+    if (active) { stopAll(); caption('Okay, bye for now! 👋', 2500); return; }   // touch again = stop
+    begin();
   });
   // long-press (about 0.7 s) tucks him away / brings him back
   let pressTimer = null, longPressed = false;
@@ -238,23 +323,24 @@
   bot.addEventListener('click', (e) => { if (longPressed) { e.stopImmediatePropagation(); longPressed = false; } }, true);
   bot.addEventListener('contextmenu', (e) => e.preventDefault());
   document.addEventListener('keydown', (e) => { if (e.key === 'Escape') stopAll(); });
-  window.addEventListener('pagehide', () => { try { synth && synth.cancel(); } catch (_) {} });
+  window.addEventListener('pagehide', stopAll);
 
   // ---------------------------------------------------------------- public API
   // Scan pages already call MoodAgent.setLive({face, feeling}). Kinesin listens in
-  // and, if the face reads low, only shows a quiet text note; he speaks the
-  // comforting line when the person touches him.
+  // and, if the face reads low, shows a quiet text note; when you touch him he
+  // starts the conversation gently.
   function react(face, feeling) {
-    if (nudged || speaking) return;
+    if (nudged || active) return;
     const lowFace = /sad|angry|fear|disgust/i.test(face || '');
     const lowFeel = /sad|stress|anx|angry|tired/i.test(feeling || '');
     if (!lowFace && !lowFeel) return;
     nudged = true; lowMood = true;
-    mode('sad'); caption('Hey… you look a little down. Tap me. 💜', 8000);
-    setTimeout(() => { if (!speaking) mode(); }, 8000);
+    mode('sad'); caption('Hey… you look a little down. Touch me and let’s talk. 💜', 8000);
+    setTimeout(() => { if (!active) mode(); }, 8000);
   }
   window.Kinesin = {
-    react, stop: stopAll, talk,
+    react, stop: stopAll, talk: begin,
+    setLang: (l) => { lang = l || 'en-US'; },   // e.g. Kinesin.setLang('bn-BD')
     mute: (m) => { prefs.muted = m !== false; savePrefs(); if (prefs.muted) stopAll(); }
   };
 
@@ -267,9 +353,9 @@
   };
   if (!hook()) { let n = 0; const iv = setInterval(() => { if (hook() || ++n > 20) clearInterval(iv); }, 500); }
 
-  // first-time hello bubble (text only; sound starts only after a tap)
+  // first-time hello bubble (text only; sound starts only after a touch)
   if (!prefs.hidden && !sessionStorage.getItem('mien-kin-hi')) {
     try { sessionStorage.setItem('mien-kin-hi', '1'); } catch (_) {}
-    setTimeout(() => caption("Hi! I'm Kinesin 🤖 Touch me and I'll say hello.", 6000), 1800);
+    setTimeout(() => { if (!active) caption("Hi! I'm Kinesin 🤖 Touch me and let's talk.", 6000); }, 1800);
   }
 })();
