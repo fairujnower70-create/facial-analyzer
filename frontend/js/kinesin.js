@@ -8,7 +8,7 @@
 // He is a friendly companion, not a therapist.
 (function () {
   if (window.Kinesin) return;
-  console.log('Kinesin v7 loaded');
+  console.log('Kinesin v8 loaded');
 
   const LS = 'mien-kinesin';
   let prefs = { muted: false, hidden: false, voiceName: null };
@@ -96,7 +96,7 @@
   // ---------------------------------------------------------------- helpers
   let token = 0;              // bumping this cancels whatever Kinesin is saying
   let capTimer = null, actx = null, master = null;
-  let nudged = false;
+  let nudged = false, cancelAt = 0, starting = false;
   const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
   const pick = (a) => a[Math.floor(Math.random() * a.length)];
   const mode = (...names) => {
@@ -158,28 +158,42 @@
   }
 
   // Speaks one line (split into short phrases so it sounds natural).
-  function say(text, t, opts) {
+  // Chrome drops or garbles a speak() that comes right after cancel(), and the
+  // voice list can still be empty on the very first touch. Both made Kinesin
+  // stutter or talk over himself before the conversation began, so we wait for
+  // the voices and give the speech queue a moment to settle first.
+  async function say(text, t, opts) {
     opts = opts || {};
     const wait = Math.max(900, text.length * 62);
     if (!synth || prefs.muted) return sleep(wait);
     const clean = text.replace(EMOJI, ' ').replace(/\s+/g, ' ').trim();
     const parts = (clean.match(/[^.!?,;]+[.!?,;]*/g) || [clean]).map((p) => p.trim()).filter(Boolean);
-    if (!parts.length) return Promise.resolve();
+    if (!parts.length) return;
+    if (!voice && !synth.getVoices().length) { await sleep(450); chooseVoice(); }
+    if (synth.speaking || synth.pending) { try { synth.cancel(); } catch (_) {} cancelAt = Date.now(); }
+    const settle = 260 - (Date.now() - cancelAt);
+    if (settle > 0) await sleep(settle);
+    if (token !== t) return;
     return new Promise((resolve) => {
-      let done = false, left = parts.length;
-      const fin = () => { if (!done) { done = true; resolve(); } };
+      let done = false, left = parts.length, guard = null;
+      const fin = () => { if (!done) { done = true; clearTimeout(guard); resolve(); } };
+      guard = setTimeout(fin, wait * 2.5 + 4000);
       try {
-        synth.cancel();
         parts.forEach((p) => {
           const u = new SpeechSynthesisUtterance(p);
           if (voice) { u.voice = voice; u.lang = voice.lang; }
           u.pitch = opts.sad ? 0.98 : 1.05;          // natural human pitch
-          u.rate = (opts.plain || opts.sad) ? 0.9 : 0.97 + Math.random() * 0.06;
+          u.rate = (opts.plain || opts.sad) ? 0.9 : 1;
           u.volume = 1;
-          u.onend = u.onerror = () => { if (--left <= 0) fin(); };
+          u.onend = () => { if (--left <= 0) fin(); };
+          u.onerror = (ev) => {
+            // cancelled by us (touch again / new line): stop waiting right away
+            if (ev && (ev.error === 'canceled' || ev.error === 'interrupted')) fin();
+            else if (--left <= 0) fin();
+          };
           synth.speak(u);
         });
-        setTimeout(fin, wait * 2.5 + 3000);
+        try { synth.resume(); } catch (_) {}
       } catch (_) { fin(); }
     });
   }
@@ -201,7 +215,7 @@
 
   async function speak(line, opts) {
     const t = token;
-    mode(opts && opts.sad ? 'sad' : 'talk'); root.classList.add('talk');
+    mode(opts && opts.sad ? 'sad' : 'talk');
     caption(line, Math.max(4000, line.length * 70));
     await say(line, t, opts);
     if (token !== t) return false;
@@ -235,13 +249,21 @@
     return out.trim();
   }
 
-  function listen() {
+  // Starts the microphone a moment after he stops talking (so he never hears
+  // himself), and keeps one steady "listening" look instead of flickering on
+  // every short restart of the browser's recogniser.
+  let quick = 0, hintShown = false;
+  function listen(delay) {
     const t = token;
     if (!active || !SR) return;
+    setTimeout(() => { if (token === t && active) startRec(t); }, delay == null ? 400 : delay);
+  }
+  function startRec(t) {
     try { rec && rec.abort(); } catch (_) {}
     rec = new SR();
     rec.lang = lang; rec.interimResults = false; rec.maxAlternatives = 1; rec.continuous = false;
     let heard = '';
+    const began = Date.now();
     rec.onresult = (ev) => { heard = (ev.results[0] && ev.results[0][0] && ev.results[0][0].transcript || '').trim(); };
     rec.onerror = (ev) => {
       if (ev && (ev.error === 'not-allowed' || ev.error === 'service-not-allowed')) {
@@ -251,14 +273,19 @@
     rec.onend = async () => {
       rec = null;
       if (token !== t || !active) return;
-      mode();
       if (!heard) {
-        silent++;
+        const lived = Date.now() - began;
+        if (silent === 99) { await finish(); return; }
+        if (lived < 1200) {                       // recogniser died straight away
+          if (++quick >= 4) { await finish("I can't hear you right now. Touch me when you're ready."); return; }
+          listen(700); return;
+        }
+        quick = 0; silent++;
         if (silent >= 3) { await finish("I'm still here. Just touch me when you want to talk again."); return; }
-        if (silent === 2) { await speak("Are you still there? I'm listening."); if (token !== t) return; }
+        if (silent === 2) { mode(); await speak("Are you still there? I'm listening."); if (token !== t) return; }
         listen(); return;
       }
-      silent = 0;
+      quick = 0; silent = 0;
       caption('“' + heard + '”', 2500);
       mode('talk');
       const { reply, crisis, kind } = await ask(heard);
@@ -267,9 +294,9 @@
       if (!ok) return;
       listen();
     };
-    mode('listen');
-    caption('🎤 Listening… speak to me', 4000);
-    try { rec.start(); } catch (_) { active = false; mode(); }
+    if (!root.classList.contains('listen')) mode('listen');
+    if (!hintShown) { hintShown = true; caption('🎤 Listening… speak to me', 4000); }
+    try { rec.start(); } catch (_) { if (++quick >= 4) { active = false; mode(); } else listen(700); }
   }
 
   async function finish(line) {
@@ -285,11 +312,14 @@
     try { rec && rec.abort(); } catch (_) {}
     rec = null;
     try { synth && synth.cancel(); } catch (_) {}
+    cancelAt = Date.now(); quick = 0; hintShown = false;
     clearTimeout(capTimer); cap.classList.remove('on');
     mode();
   }
 
   async function begin() {
+    if (starting) return;
+    starting = true;
     stopAll(); const t = token;
     active = true; silent = 0;
     const hello = lowMood
@@ -298,12 +328,13 @@
     const sad = lowMood; lowMood = false;
     if (!SR) {
       await speak(hello, { sad });
+      starting = false;
       if (token !== t) return;
       caption("I can't hear you in this browser, but you can try Chrome, Edge or Safari so we can talk.", 7000);
       active = false; return;
     }
-    audio();
     const ok = await speak(hello, { sad });
+    starting = false;
     if (!ok || token !== t) return;
     listen();
   }
@@ -316,9 +347,11 @@
   });
   // long-press (about 0.7 s) tucks him away / brings him back
   let pressTimer = null, longPressed = false;
-  const startPress = () => { longPressed = false; clearTimeout(pressTimer); pressTimer = setTimeout(() => { longPressed = true; stopAll(); root.classList.toggle('hidden'); prefs.hidden = root.classList.contains('hidden'); savePrefs(); }, 700); };
+  const startPress = () => { longPressed = false; clearTimeout(pressTimer); pressTimer = setTimeout(() => { longPressed = true; stopAll(); root.classList.toggle('hidden'); prefs.hidden = root.classList.contains('hidden'); savePrefs(); }, 1100); };
   const endPress = () => clearTimeout(pressTimer);
-  bot.addEventListener('pointerdown', startPress);
+  let pdx = 0, pdy = 0;
+  bot.addEventListener('pointermove', (e) => { if (Math.abs(e.clientX - pdx) + Math.abs(e.clientY - pdy) > 10) endPress(); });
+  bot.addEventListener('pointerdown', (e) => { pdx = e.clientX; pdy = e.clientY; startPress(); });
   ['pointerup', 'pointerleave', 'pointercancel'].forEach((ev) => bot.addEventListener(ev, endPress));
   bot.addEventListener('click', (e) => { if (longPressed) { e.stopImmediatePropagation(); longPressed = false; } }, true);
   bot.addEventListener('contextmenu', (e) => e.preventDefault());
